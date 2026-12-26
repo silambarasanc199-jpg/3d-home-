@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>3D House Walkthrough</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:100%;height:100%;overflow:hidden;background:#0e1116;font-family:system-ui,sans-serif}
+#app{position:fixed;top:0;left:0;right:0;bottom:0;display:flex;flex-direction:column;background:#0e1116}
+#stage{flex:1;min-height:0;position:relative;overflow:hidden;background:linear-gradient(#b9c8da 0%,#dfe3ea 45%,#e9ddd4 70%,#8d8f93 100%)}
+canvas{display:block;width:100%;height:100%;touch-action:none}
+#bar{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;padding:8px 8px calc(8px + env(safe-area-inset-bottom))}
+button{min-height:40px;border:1px solid #333b47;border-radius:8px;background:#1b212b;color:#e8ebf0;font-size:12px}
+button:active,button.on{background:#d9a86c;color:#111}
+#msg{position:absolute;left:12px;right:12px;top:40%;padding:14px;border-radius:10px;background:rgba(14,17,22,.92);color:#fff;text-align:center;font-size:14px;line-height:1.5}
+@media(orientation:landscape){#bar{grid-template-columns:repeat(10,1fr);padding-top:4px}button{min-height:34px;font-size:11px}}
+#walk{grid-column:1/-1;background:#d9a86c;color:#111;font-weight:700}
+.w{display:none}
+body.walk #bar{display:none}
+body.walk #exit,body.walk #full2{display:block}
+body.walk #joy,body.walk #hint{display:block}
+#exit,#full2{position:absolute;top:10px;padding:0 14px}
+#exit{left:10px}#full2{right:10px}
+#hint{position:absolute;top:58px;left:0;right:0;text-align:center;color:#fff;font-size:11px;text-shadow:0 1px 3px #000;pointer-events:none}
+#joy{position:absolute;left:18px;bottom:calc(18px + env(safe-area-inset-bottom));width:112px;height:112px;border-radius:50%;background:rgba(10,12,16,.4);border:2px solid rgba(255,255,255,.45);touch-action:none}
+#knob{position:absolute;left:31px;top:31px;width:46px;height:46px;border-radius:50%;background:rgba(255,255,255,.8);pointer-events:none}
+#act{display:none;position:absolute;right:16px;bottom:calc(42px + env(safe-area-inset-bottom));min-height:54px;max-width:52%;padding:8px 18px;border-radius:28px;background:#d9a86c;color:#111;font-weight:700;font-size:13px}
+#fade{position:absolute;inset:0;top:0;left:0;right:0;bottom:0;background:#000;opacity:0;pointer-events:none;transition:opacity .3s}
+#status{display:none;position:absolute;left:50%;top:84px;transform:translateX(-50%);white-space:nowrap;padding:6px 14px;border:1px solid #59c8ff;border-radius:6px;background:rgba(6,12,22,.8);color:#dff4ff;font-size:12px;letter-spacing:2px;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage">
+    <div id="fade"></div>
+    <button id="exit" class="w">Exit walk</button><button id="full2" class="w">Fullscreen</button>
+    <div id="hint" class="w">Joystick or WASD to walk · drag or mouse to look · E to interact</div>
+    <div id="joy" class="w"><div id="knob"></div></div>
+    <button id="act"></button>
+    <div id="status"></div>
+    <div id="msg">Loading 3D engine…</div>
+  </div>
+  <div id="bar">
+    <button id="walk">START WALKTHROUGH</button>
+    <button data-v="front">Front</button><button data-v="left">Left</button><button data-v="right">Right</button><button data-v="rear">Rear</button><button data-v="top">Top</button>
+    <button id="zin">Zoom +</button><button id="zout">Zoom −</button><button id="reset">Reset</button><button id="full">Fullscreen</button><button id="spin">Rotate</button>
+  </div>
+</div>
+<script>
+"use strict";
+var stage=document.getElementById('stage'),msg=document.getElementById('msg');
+function say(t){msg.style.display='block';msg.textContent=t}
+window.addEventListener('error',function(e){if(e.message)say('Error: '+e.message+(e.lineno?' (line '+e.lineno+')':''))});
+
+/* ---------- load Three.js (classic script, with backup CDN) ---------- */
+var SOURCES=['https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js',
+             'https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js',
+             'https://unpkg.com/three@0.128.0/build/three.min.js'];
+function load(i){
+  if(i>=SOURCES.length){say('Could not download Three.js. Check your internet connection, then reload.');return}
+  var s=document.createElement('script'),done=false;
+  function next(){if(done)return;done=true;s.onload=s.onerror=null;s.remove();load(i+1)}
+  var t=setTimeout(next,10000);
+  s.onload=function(){clearTimeout(t);if(done)return;done=true;
+    if(!window.THREE){load(i+1);return}
+    try{init()}catch(err){say('Could not build the model: '+err.message)}};
+  s.onerror=function(){clearTimeout(t);next()};
+  s.src=SOURCES[i];document.head.appendChild(s);
+}
+
+/* ===NAV-START=== walking, floors and collision (no graphics in this block) */
+var NAV=(function(){
+  var H=4.2,PL=0.36,R=4.2,CX=0,CZ=-1.5,SW=1.6,STEPS=28,RAD=0.28;
+  /* staircase centre line (S shape), relative to the glass cylinder centre */
+  var CP=[[-0.6,3.0],[0.9,2.45],[2.25,1.25],[2.3,-0.2],[1.0,-0.95],[-0.8,-0.9],[-2.25,-1.45],[-2.05,-2.75],[-0.4,-3.15],[1.4,-3.05],[2.95,-3.2]];
+  var path=(function(){
+    function cr(a,b,c,d,t){return 0.5*(2*b+(c-a)*t+(2*a-5*b+4*c-d)*t*t+(3*b-a-3*c+d)*t*t*t)}
+    var raw=[],i,k;
+    for(i=0;i<CP.length-1;i++){
+      var a=CP[Math.max(0,i-1)],b=CP[i],c=CP[i+1],d=CP[Math.min(CP.length-1,i+2)];
+      for(k=0;k<30;k++)raw.push([CX+cr(a[0],b[0],c[0],d[0],k/30),CZ+cr(a[1],b[1],c[1],d[1],k/30)]);
+    }
+    raw.push([CX+CP[CP.length-1][0],CZ+CP[CP.length-1][1]]);
+    var len=[0];for(i=1;i<raw.length;i++)len.push(len[i-1]+Math.hypot(raw[i][0]-raw[i-1][0],raw[i][1]-raw[i-1][1]));
+    var total=len[len.length-1],N=STEPS*8,out=[],j=0;
+    for(i=0;i<=N;i++){
+      var s=total*i/N;while(j<raw.length-2&&len[j+1]<s)j++;
+      var t=(s-len[j])/(len[j+1]-len[j]||1);
+      out.push([raw[j][0]+(raw[j+1][0]-raw[j][0])*t,raw[j][1]+(raw[j+1][1]-raw[j][1])*t]);
+    }
+    return out;
+  })();
+  var N=path.length-1;
+  function stepY(i){return PL+(H-PL)*Math.min(STEPS,Math.floor(i/8)+1)/STEPS}
+  function side(i,off){
+    var a=path[Math.max(0,i-1)],b=path[Math.min(N,i+1)],dx=b[0]-a[0],dz=b[1]-a[1],l=Math.hypot(dx,dz)||1;
+    return [path[i][0]-dz/l*off,path[i][1]+dx/l*off];
+  }
+  function onStair(x,z){
+    var best=1e9,bi=0;
+    for(var i=0;i<=N;i++){var dx=x-path[i][0],dz=z-path[i][1],d=dx*dx+dz*dz;if(d<best){best=d;bi=i}}
+    if(best>SW*SW/4)return null;
+    if(bi===0&&(x-path[0][0])*(path[1][0]-path[0][0])+(z-path[0][1])*(path[1][1]-path[0][1])<0)return null;
+    return stepY(bi);
+  }
+  function makeWorld(){return {walls:[],circles:[],floors:[]}}
+  function wall(w,ax,az,bx,bz,y0,y1,id){w.walls.push({ax:ax,az:az,bx:bx,bz:bz,y0:y0,y1:y1,id:id||'',off:false})}
+  function rectWalls(w,x0,x1,z0,z1,y0,y1){wall(w,x0,z0,x1,z0,y0,y1);wall(w,x1,z0,x1,z1,y0,y1);wall(w,x1,z1,x0,z1,y0,y1);wall(w,x0,z1,x0,z0,y0,y1)}
+  function floorRect(w,x0,x1,z0,z1,y){w.floors.push(function(x,z){return x>=x0&&x<=x1&&z>=z0&&z<=z1?y:null})}
+  function segDist(x,z,s){
+    var dx=s.bx-s.ax,dz=s.bz-s.az,t=((x-s.ax)*dx+(z-s.az)*dz)/(dx*dx+dz*dz||1);
+    t=Math.max(0,Math.min(1,t));return Math.hypot(x-s.ax-dx*t,z-s.az-dz*t);
+  }
+  /* highest floor the player can step to from height "feet" */
+  function floorAt(w,x,z,feet){
+    var best=null;
+    for(var i=0;i<w.floors.length;i++){var y=w.floors[i](x,z);if(y!==null&&y<=feet+0.5&&(best===null||y>best))best=y}
+    return best;
+  }
+  function free(w,p,x,z){
+    var y=floorAt(w,x,z,p.y);
+    if(y===null||y<p.y-0.55)return null;
+    var lo=Math.max(p.y,y)+0.35,hi=Math.max(p.y,y)+1.7,i,s;
+    for(i=0;i<w.walls.length;i++){s=w.walls[i];
+      if(s.off||s.y1<lo||s.y0>hi)continue;
+      var d=segDist(x,z,s);if(d<RAD&&d<segDist(p.x,p.z,s)-1e-9)return null;
+    }
+    for(i=0;i<w.circles.length;i++){s=w.circles[i];
+      if(s.y1<lo||s.y0>hi)continue;
+      var n=Math.hypot(x-s.x,z-s.z);if(n<s.r+RAD&&n<Math.hypot(p.x-s.x,p.z-s.z)-1e-9)return null;
+    }
+    return y;
+  }
+  /* small sub-steps, sliding along whatever blocks */
+  function move(w,p,dx,dz){
+    var n=Math.max(1,Math.ceil(Math.hypot(dx,dz)/0.06));
+    for(var i=0;i<n;i++){
+      var x=p.x+dx/n,z=p.z+dz/n,y=free(w,p,x,z);
+      if(y!==null){p.x=x;p.z=z;p.y=y;continue}
+      y=free(w,p,x,p.z);if(y!==null){p.x=x;p.y=y}
+      y=free(w,p,p.x,z);if(y!==null){p.z=z;p.y=y}
+    }
+  }
+
+  /* ----- outside ----- */
+  var ext=makeWorld();
+  var STEPBOX=[[-2.90,3.41,-0.05,0.55,-0.088],[-2.89,2.90,0.55,1.10,-0.312],[-2.89,2.38,1.10,1.65,-0.529],[-2.89,1.88,1.65,2.20,-0.737]];
+  floorRect(ext,-9,9,-4,13,-1.2);
+  floorRect(ext,-4.2,6.65,-3.8,0.35,0);
+  STEPBOX.forEach(function(b){floorRect(ext,b[0],b[1],b[2],b[3],b[4])});
+  [[-4.3,0.3,-1.12,0.3],[-1.12,0.3,-1.12,-0.3],[-1.12,-0.3,-0.72,-0.3],[-0.72,-0.3,-0.72,-1.2],
+   [0.46,-1.2,1.72,-1.2],[1.72,-1.2,1.75,0],[1.75,0,3.65,0],[3.65,0,3.7,-1],[3.7,-1,6.2,-1],[6.2,-1,6.2,-0.6],[6.2,-0.6,6.65,-0.6],[6.65,-0.6,6.65,-4],
+   [-9,0.7,-4.2,0.7],[-4.2,0.7,-4.2,0.3],[-9,13,9,13],[-9,0.7,-9,13],[9,-4,9,13],[-0.72,-1.75,0.46,-1.75]
+  ].forEach(function(s){wall(ext,s[0],s[1],s[2],s[3],-2,3)});
+  wall(ext,-0.72,-1.2,0.46,-1.2,-2,3,'door');
+  rectWalls(ext,-5.8,-2.95,1.4,3,-2,0);
+  rectWalls(ext,2.15,8.8,2,4,-2,0);
+  ext.circles.push({x:-3.03,z:1.3,r:0.45,y0:-2,y1:3});
+
+  /* ----- inside ----- */
+  var inn=makeWorld();
+  floorRect(inn,-9,9,-8,9,0);
+  inn.floors.push(function(x,z){return Math.hypot(x-CX,z-CZ)<=R+0.35?PL:null});
+  inn.floors.push(onStair);
+  inn.floors.push(function(x,z){return x>=-9&&x<=9&&z>=-8&&z<=9&&Math.hypot(x-CX,z-CZ)>=R-0.03?H:null});
+  [[-9,-8,9,-8],[-9,9,-9,-8]].forEach(function(s){wall(inn,s[0],s[1],s[2],s[3],-1,8.5)});
+  /* stair side walls */
+  [-SW/2,SW/2].forEach(function(off){
+    for(var i=0;i<N;i+=4){var a=side(i,off),b=side(Math.min(N,i+4),off);wall(inn,a[0],a[1],b[0],b[1],-1,stepY(i)+1.05)}
+  });
+  /* glass cylinder (angle = atan2(x,z)); open doorway at the front */
+  var gap=Math.atan2(-0.6,4.0),GAPW=0.36;
+  var exitA=Math.atan2(path[N][0]-CX,path[N][1]-CZ),EXW=0.27;
+  function ringWalls(y0,y1,centre,half){
+    for(var i=0;i<72;i++){
+      var a=-Math.PI+i*Math.PI/36,b=a+Math.PI/36,m=a+Math.PI/72;
+      if(Math.abs(Math.atan2(Math.sin(m-centre),Math.cos(m-centre)))<half)continue;
+      wall(inn,CX+R*Math.sin(a),CZ+R*Math.cos(a),CX+R*Math.sin(b),CZ+R*Math.cos(b),y0,y1);
+    }
+  }
+  ringWalls(0,3.5,gap,GAPW);
+  ringWalls(H,H+1.1,exitA,EXW);
+
+  /* ----- living hall (z 9.2 to 26), straight stair and mezzanine ----- */
+  var HS={x0:7.3,x1:8.85,z0:21,z1:14.2,n:24};
+  function hsY(z){return H*Math.min(HS.n,Math.max(1,Math.ceil((HS.z0-z)/(HS.z0-HS.z1)*HS.n)))/HS.n}
+  floorRect(inn,-9,9,9,26,0);
+  inn.floors.push(function(x,z){return x>=HS.x0&&x<=HS.x1&&z>=HS.z1&&z<=HS.z0?hsY(z):null});
+  floorRect(inn,-9,-1.8,9,14,H);floorRect(inn,-1.8,1.8,9,11.5,H);floorRect(inn,1.8,9,9,14.2,H);
+  [[-9,9,-9,26],[-9,26,9,26],[9,26,9,9],[-9,9.1,-1.3,9.1],[1.3,9.1,9,9.1]].forEach(function(s){wall(inn,s[0],s[1],s[2],s[3],-1,8.5)});
+  /* stair sides */
+  for(var si=0;si<HS.n;si++){
+    var za=HS.z0-(HS.z0-HS.z1)*si/HS.n,zb=HS.z0-(HS.z0-HS.z1)*(si+1)/HS.n,top=H*(si+1)/HS.n+1.05;
+    wall(inn,HS.x0,za,HS.x0,zb,-1,top);wall(inn,HS.x1,za,HS.x1,zb,-1,top);
+  }
+  /* mezzanine glass railings */
+  var RAILS=[[-9,14,-1.8,14],[-1.8,14,-1.8,11.5],[-1.8,11.5,1.8,11.5],[1.8,11.5,1.8,14.2],[1.8,14.2,7.3,14.2],[8.85,14.2,9,14.2]];
+  RAILS.forEach(function(s){wall(inn,s[0],s[1],s[2],s[3],H,H+1.1)});
+  /* furniture footprints: x0,x1,z0,z1,y0,height */
+  var SOLID=[
+    [-5.1,-3.7,16,22,0,.9],[-3.7,0.3,16,17.3,0,.9],[-3.7,-0.9,20.7,22,0,.9],   /* sectional */
+    [2.1,3.2,18.1,19.3,0,.9],                                                    /* lounge chair */
+    [-6.8,-3.8,11.3,12.7,0,.8],                                                  /* dining table */
+    [-2.9,-1.4,9.2,9.7,0,2.6],                                                   /* display shelves */
+    [1.8,9,9.2,13.05,0,3.8],[2.2,6.9,13.05,13.55,0,.7],                          /* TV wall, console */
+    [-8.9,-7.8,14.6,16.8,0,.9],                                                  /* side sofa */
+    [3.4,7.05,10.4,12.6,H,.9],[6.5,7.05,9.75,10.35,H,.7],[6.5,7.05,12.7,13.2,H,.7] /* bed, night tables */
+  ];
+  SOLID.forEach(function(b){rectWalls(inn,b[0],b[1],b[2],b[3],b[4],b[4]+b[5])});
+  [[-0.7,18.9,0.82,0],[-7.7,20.4,0.5,0],[-8.3,23,0.5,0],[-7.6,10.4,0.55,H],[-4.4,10.8,0.55,H]].forEach(function(c){inn.circles.push({x:c[0],z:c[1],r:c[2],y0:c[3],y1:c[3]+1})});
+  [-6.2,-5.25,-4.3].forEach(function(x){[10.85,13.15].forEach(function(z){inn.circles.push({x:x,z:z,r:0.3,y0:0,y1:1})})});
+
+  /* master bedroom, east of the upper floor */
+  wall(inn,9,-8,9,9,-1,3.9);wall(inn,9,-8,9,-0.1,3.9,8.5);wall(inn,9,1.2,9,9,3.9,8.5);
+  [[9.2,-6,9.2,-0.1],[9.2,1.2,9.2,2],[9.2,-6,17.6,-6],[9.2,2,17.6,2],[17.6,-6,17.6,2],[9,-0.1,9.2,-0.1],[9,1.2,9.2,1.2]].forEach(function(q){wall(inn,q[0],q[1],q[2],q[3],3.9,8.5)});
+  wall(inn,9.1,-0.1,9.1,1.2,3.9,6.6,'beddoor');
+  [[10.45,12.95,-6,-3.35],[9.45,10.2,-6,-5.4],[13.1,13.85,-6,-5.4],[14.05,15.4,-6,-5.5],[14.45,15,-5.25,-4.75],[15.5,17.6,-6,-5.4],
+   [16,16.95,-1.05,-0.15],[17.3,17.6,-4.9,-0.1]].forEach(function(b){rectWalls(inn,b[0],b[1],b[2],b[3],H,H+1.2)});
+  [[15.35,0.1,0.32],[15.7,1.1,0.36],[17.1,1.3,0.4]].forEach(function(c){inn.circles.push({x:c[0],z:c[1],r:c[2],y0:H,y1:H+1.2})});
+  /* ----- secret underground level beneath the master bedroom ----- */
+  var U={yb:-13,sx:18.7,sz:2.9,Rm:5.5,W:1.8,T:Math.PI*3,N:84,
+    hx0:12.4,hx1:14.0,hz0:-1.6,hz1:1.9,fy:H-12*0.18,open:false,gate:false};
+  U.rise=(U.fy-U.yb)/U.N;
+  U.point=function(t,r){return [U.sx-r*Math.cos(t),U.sz+r*Math.sin(t)]};
+  U.stepY=function(t){return U.fy-U.rise*Math.min(U.N,Math.floor(t/U.T*U.N)+1)};
+  function inHole(x,z){return x>U.hx0&&x<U.hx1&&z>U.hz0&&z<U.hz1}
+  inn.floors.push(function(x,z){return x>=9&&x<=17.6&&z>=-6&&z<=2&&!(U.open&&inHole(x,z))?H:null});
+  inn.floors.push(function(x,z){return U.open&&inHole(x,z)?H-0.18*Math.min(12,Math.floor((z-U.hz0)/(U.hz1-U.hz0)*12)+1):null});
+  floorRect(inn,U.hx0,U.hx1,U.hz1,3.05,U.fy);
+  [0,1].forEach(function(turn){
+    inn.floors.push(function(x,z){
+      var dx=x-U.sx,dz=z-U.sz;if(Math.abs(Math.hypot(dx,dz)-U.Rm)>U.W/2)return null;
+      var t=Math.atan2(dz,-dx);if(t<0)t+=Math.PI*2;t+=turn*Math.PI*2;
+      return t<=U.T?U.stepY(t):null;
+    });
+  });
+  floorRect(inn,23.3,28,-1.8,2.9,U.yb);floorRect(inn,28,50,-1.8,4.6,U.yb);
+  /* invisible edges of the spiral; the last outer piece stays open onto the landing */
+  [U.Rm-U.W/2,U.Rm+U.W/2].forEach(function(r){
+    for(var i=0;i<U.N;i++){
+      var t0=U.T*i/U.N,t1=U.T*(i+1)/U.N;if(t1>U.T-0.3)continue;
+      var a=U.point(t0,r),b=U.point(t1,r),y=U.fy-U.rise*i;
+      wall(inn,a[0],a[1],b[0],b[1],y-1,y+1.1);
+    }
+  });
+  /* hatch flight */
+  var hatchWalls=[];
+  [[U.hx0,U.hz0,U.hx0,U.hz1],[U.hx1,U.hz0,U.hx1,U.hz1]].forEach(function(s){wall(inn,s[0],s[1],s[2],s[3],1,H+1.2,'hatch')});
+  wall(inn,U.hx0,U.hz1,U.hx1,U.hz1,4.05,H+1.2,'hatch');
+  [[U.hx0,U.hz1,U.hx0,3.05],[U.hx1,U.hz1,U.hx1,2.6]].forEach(function(s){wall(inn,s[0],s[1],s[2],s[3],1,3.7)});
+  inn.walls.forEach(function(w){if(w.id==='hatch'){w.off=true;hatchWalls.push(w)}});
+  /* bottom landing, tunnel, tiger door and passage */
+  [[23.3,-1.8,23.3,2.9],[23.3,-1.8,38,-1.8],[25.15,2.9,28,2.9],[28,2.9,28,4.6],[28,4.6,38,4.6],
+   [38,-1.8,38,-0.2],[38,3,38,4.6],[38,-1.3,50,-1.3],[38,4.1,50,4.1],[50,-1.3,50,4.1]].forEach(function(s){wall(inn,s[0],s[1],s[2],s[3],U.yb-1,U.yb+5)});
+  wall(inn,37.7,-0.2,37.7,3,U.yb-1,U.yb+5,'gate');
+  U.openHatch=function(){U.open=true;hatchWalls.forEach(function(w){w.off=false})};
+  U.openGate=function(){U.gate=true;inn.walls.forEach(function(w){if(w.id==='gate')w.off=true})};
+
+  return {U:U,HS:HS,hsY:hsY,RAILS:RAILS,SOLID:SOLID,H:H,PL:PL,R:R,CX:CX,CZ:CZ,SW:SW,STEPS:STEPS,path:path,N:N,stepY:stepY,side:side,onStair:onStair,
+    ext:ext,inn:inn,gap:gap,GAPW:GAPW,exitA:exitA,EXW:EXW,wall:wall,rectWalls:rectWalls,move:move,floorAt:floorAt};
+})();
+/* ===NAV-END=== */
+
+var SKIPPED=[];
+function skipped(name,e){if(SKIPPED.indexOf(name)<0){SKIPPED.push(name);if(window.console)console.warn('Skipped decoration: '+name,e)}}
+function decor(name,fn){try{fn()}catch(e){skipped(name,e)}}
+function init(){
+/* ================= SETUP ================= */
+var renderer;
+try{renderer=new THREE.WebGLRenderer({antialias:true,alpha:true,powerPreference:'high-performance'})}
+catch(e){say('WebGL is not available. Open this file in Google Chrome with hardware acceleration enabled.');return}
+renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,1.75));
+renderer.outputEncoding=THREE.sRGBEncoding;
+renderer.toneMapping=THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure=1.15;
+renderer.shadowMap.enabled=true;
+renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+renderer.shadowMap.autoUpdate=false;
+stage.appendChild(renderer.domElement);
+renderer.domElement.addEventListener('webglcontextlost',function(e){e.preventDefault();say('The phone ran out of graphics memory. Close other apps and reload.')});
+
+var scene=new THREE.Scene();
+var camera=new THREE.PerspectiveCamera(24,1,0.5,300);
+var D=38,HOR=3;               /* front camera distance and horizon height */
+
+/* ---------- photo mapping: pixel (716x716 photo) + depth z -> world ---------- */
+function X(px,z){return (px-358)/45*(D-z)/D}
+function Y(py,z){return HOR+((635-py)/45-HOR)*(D-z)/D}
+
+/* ---------- reflection environment ---------- */
+var envScene=new THREE.Scene();
+var sky=new THREE.SphereGeometry(50,24,16),cols=[],p=sky.attributes.position;
+for(var i=0;i<p.count;i++){
+  var h=p.getY(i)/50,c=h>0.25?[0.28,0.40,0.62]:h>0?[0.85,0.68,0.56]:[0.05,0.06,0.06];
+  cols.push(c[0],c[1],c[2]);
+}
+sky.setAttribute('color',new THREE.Float32BufferAttribute(cols,3));
+envScene.add(new THREE.Mesh(sky,new THREE.MeshBasicMaterial({vertexColors:true,side:THREE.BackSide})));
+var pm=new THREE.PMREMGenerator(renderer);
+scene.environment=pm.fromScene(envScene,0.02).texture;
+pm.dispose();
+
+/* ================= MATERIALS ================= */
+function lin(hex){return new THREE.Color(hex).convertSRGBToLinear()}
+function mat(hex,rough,metal,extra){
+  var m=new THREE.MeshStandardMaterial({color:lin(hex),roughness:rough,metalness:metal||0,envMapIntensity:0.6});
+  if(extra)for(var k in extra)m[k]=extra[k];
+  return m;
+}
+function glow(hex,power){return mat(hex,0.9,0,{emissive:lin(hex),emissiveIntensity:power})}
+var WALL=mat('#555b63',0.72,0.05),SLAB=mat('#62686f',0.62,0.08),SOFFIT=mat('#474b51',0.8),
+    FRAME=mat('#101215',0.35,0.75),STONE=mat('#70757b',0.8),GROUND=mat('#4a4e50',0.95),
+    ROOM=glow('#d9b98c',0.32),FLOOR=mat('#8a6a4c',0.6),CEIL=glow('#f0d4a8',0.38),
+    SOFA=mat('#d8d0c2',0.95),WOOD=mat('#4b3626',0.6),ART=mat('#6f7474',0.7),
+    LAMP=glow('#ffd29a',1.6),LED=glow('#ffe3b8',1.5),CURT=glow('#cfc8bd',0.28),
+    POT=mat('#d8d8d4',0.45),TRUNK=mat('#3a2b20',0.95),SOIL=mat('#17150f',1);
+var GLASS=mat('#8fa9bc',0.04,0.55,{transparent:true,opacity:0.2,depthWrite:false,side:THREE.DoubleSide,envMapIntensity:1.6});
+var PANEL=mat('#9db4c4',0.05,0.4,{transparent:true,opacity:0.16,depthWrite:false,side:THREE.DoubleSide,envMapIntensity:1.5});
+
+/* ================= GEOMETRY HELPERS ================= */
+var target=scene;
+function add(geo,m,cast){
+  var o=new THREE.Mesh(geo,m);
+  var clear=m.transparent===true;
+  o.castShadow=cast!==false&&!clear;o.receiveShadow=!clear;
+  target.add(o);return o;
+}
+function v2(a){return new THREE.Vector2(a[0],a[1])}
+function extrude(pts,depth,bevel,holes){
+  var s=new THREE.Shape(pts.map(v2));
+  if(holes)holes.forEach(function(h){s.holes.push(new THREE.Path(h.map(v2)))});
+  var b=Math.min(bevel||0,depth*0.3);
+  var g=new THREE.ExtrudeGeometry(s,{depth:depth-2*b,bevelEnabled:b>0,bevelSize:b,bevelThickness:b,bevelOffset:-b,bevelSegments:2,curveSegments:8});
+  g.translate(0,0,b);return g;
+}
+/* front-elevation solid: outline in photo pixels, between two depths */
+function elev(px,z0,z1,m,bevel,holes){
+  var f=function(q){return [X(q[0],z1),
